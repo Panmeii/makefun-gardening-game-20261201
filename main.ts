@@ -45,12 +45,48 @@ function imageDimensions(path: string): { width: number; height: number } | null
 }
 
 /**
+ * The second half of the network check: every .js/.mjs file under game/ is
+ * scanned for a string that would reach outside the game — an http(s) URL, a
+ * protocol-relative //host path, or a fetch of one — and for eval / new
+ * Function, which the hosted site's content policy blocks outright. Only
+ * quoted string literals are read, so the // in an ordinary code comment can
+ * never trip it; a data: URI is fine, since it loads nothing.
+ */
+function networkReferencesInGame(): string[] {
+  const problems: string[] = [];
+  const literal = /['"`]([^'"`\n]{0,512})['"`]/g;
+  const walk = (dir: string): string[] => {
+    const found: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) found.push(...walk(path));
+      else if (entry.isFile() && (entry.name.endsWith('.js') || entry.name.endsWith('.mjs'))) found.push(path);
+    }
+    return found;
+  };
+  for (const path of walk(gameDir)) {
+    const rel = path.slice(gameDir.length + 1);
+    const source = readFileSync(path, 'utf8');
+    for (const match of source.matchAll(literal)) {
+      const value = match[1];
+      if (/^https?:\/\//i.test(value) || /^\/\/[^/]/.test(value)) {
+        problems.push(`preflight: game/${rel} names a network address: ${value.slice(0, 80)}`);
+      }
+    }
+    if (/\beval\s*\(/.test(source)) problems.push(`preflight: game/${rel} calls eval, which the hosted site blocks`);
+    if (/\bnew\s+Function\s*\(/.test(source)) problems.push(`preflight: game/${rel} uses new Function, which the hosted site blocks`);
+  }
+  return problems;
+}
+
+/**
  * Every problem the preflight finds, one line each: a missing page, a shot
  * outside the caps, or a reference in the game that would load over the
  * network. An empty list means the entry is ready to hand in.
  */
 function preflightProblems(): string[] {
   const problems: string[] = [];
+  problems.push(...networkReferencesInGame());
   const indexPath = join(gameDir, 'index.html');
   if (!existsSync(indexPath)) {
     problems.push('preflight: game/index.html is missing (the page a browser opens)');
